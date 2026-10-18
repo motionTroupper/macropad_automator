@@ -33,6 +33,8 @@ Python background process on Windows:
 - Looks up the appropriate key/color configuration in `config.json`.
 - Sends the merged configuration to the macropad via serial (COM4).
 - Interprets special messages (`MSG:TYPE`, `MSG:OPEN`) received from the macropad and executes them.
+- Drives OBS over obs-websocket while Teams sits in an OBS zone: launches it, pins the
+  virtual camera, records, and closes it again (see `zones.json` -> `obs`).
 
 ### `config.json`
 JSON file defining context-specific key behavior and LED color:
@@ -53,6 +55,9 @@ The base configuration loaded by the macropad at startup if no context is yet kn
 - 🧪 UUID key support (generates and re-types a UUID string)
 - 🪟 Auto-detection of app/window context using regex titles
 - ⌨️ Keyboard layout switching (EN/ES) based on context
+- 🎥 OBS lifecycle follows the Teams window: a single OBS instance is started when Teams
+  enters an OBS zone and closed when it leaves, with the virtual camera pinned to the
+  camera scene while the program scene is what gets recorded
 
 ---
 
@@ -60,9 +65,12 @@ The base configuration loaded by the macropad at startup if no context is yet kn
 
 - **Hardware**: A CircuitPython-compatible board with HID + CDC support (e.g., Raspberry Pi Pico)
 - **OS**: Windows
+- **OBS Studio** 28+ (32.2.1 tested) with its websocket server enabled, for the Teams
+  camera/recording automation. Port and password are read from OBS's own
+  `%APPDATA%\obs-studio\plugin_config\obs-websocket\config.json`.
 - **Python packages**:
   ```bash
-  pip install pyserial pystray pygetwindow pywin32 psutil keyboard
+  pip install pyserial pystray pygetwindow pywin32 psutil keyboard obsws-python
   ```
 
 ---
