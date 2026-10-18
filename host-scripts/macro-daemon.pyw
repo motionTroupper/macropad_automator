@@ -189,7 +189,10 @@ serial_queue = queue.Queue()
 APP_OVERRIDES = {}
 ZONE_DEFINITIONS = {}
 BORDER_OFFSET = {}
-HARDWARE_ID_MAP = {}
+HARDWARE_ID_MAP = {}   ## every location's monitors merged, plus the laptop panel
+LOCATIONS = {}         ## name -> {monitors, inactivity_budget, on_enter, on_exit}
+LAPTOP_MONITORS = {}   ## panels belonging to no location; they trigger nothing
+CURRENT_LOCATION = None
 TEAMS_RECORDING_TOP = 0
 TEAMS_RECORDING_LEFT = 0
 TEAMS_TOP = 0
@@ -343,15 +346,23 @@ def active_monitors():
 
 def load_zones_config():
     global ZONE_DEFINITIONS, HARDWARE_ID_MAP, BORDER_OFFSET, APP_OVERRIDES, ZONE_CYCLE
-    global CUSTOM_INACTIVITY_CHECK, OBS_CONFIG
+    global LOCATIONS, LAPTOP_MONITORS, OBS_CONFIG
     try:
         with open("zones.json", "r") as f:
             data = json.load(f)
             ZONE_DEFINITIONS = data.get("areas", {})
-            HARDWARE_ID_MAP = data.get("hardware_mapping", {}) # <--- NUEVO
             APP_OVERRIDES = data.get("app_overrides", {})
-            CUSTOM_INACTIVITY_CHECK = data.get("custom_inactivity_check", {})
+            LOCATIONS = data.get("locations", {})
+            LAPTOP_MONITORS = data.get("laptop_monitors", {})
             OBS_CONFIG = data.get("obs", {})
+
+            ## Monitors are declared per location, but the alias lookup the zone
+            ## code does is location-agnostic: flatten every location plus the
+            ## laptop panel into one map so get_monitor_rect_by_alias keeps
+            ## behaving exactly as it did with the old flat hardware_mapping.
+            HARDWARE_ID_MAP = dict(LAPTOP_MONITORS)
+            for location in LOCATIONS.values():
+                HARDWARE_ID_MAP.update(location.get("monitors", {}))
 
             cycle = data.get("cycle")
             if isinstance(cycle, list) and cycle:
@@ -361,7 +372,7 @@ def load_zones_config():
             offset_key = f"offsets-{hostname}"
             BORDER_OFFSET = data.get(offset_key, data.get("offsets-default", {}))
 
-            print(f"Loaded {len(ZONE_DEFINITIONS)} zones, {len(HARDWARE_ID_MAP)} hardware monitors, cycle of {len(ZONE_CYCLE)} zones, {len(CUSTOM_INACTIVITY_CHECK)} custom inactivity budgets.")
+            print(f"Loaded {len(ZONE_DEFINITIONS)} zones, {len(HARDWARE_ID_MAP)} hardware monitors, cycle of {len(ZONE_CYCLE)} zones, locations {list(LOCATIONS)}.")
     except Exception as e:
         print(f"Error loading zones.json: {e}")
 
@@ -1538,21 +1549,181 @@ def monitor_power_state():
         time.sleep(2)
 
 
+## --- Location tracking -----------------------------------------------------
+## Monitors are declared per location in zones.json. The active location is
+## whichever one owns a currently attached monitor; the laptop panel belongs to
+## no location, so working from the lid alone keeps the last known location
+## rather than clearing it. A change runs the old location's `on_exit` commands
+## and then the new one's `on_enter`.
+LOCATION_FILE = "./location.json"
+LOCATION_POLL_SECONDS = 10
+
+
+def load_persisted_location():
+    """Location left behind by a previous run.
+
+    Persisted because supervisor.py restarts the daemon: without it, coming
+    back up with only the laptop panel attached would leave no location at all,
+    and we could not tell whether a location's scripts had already run."""
+    try:
+        with open(LOCATION_FILE, 'r') as f:
+            return json.load(f).get("location")
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        print(f"Location: could not read {LOCATION_FILE}: {e}")
+        return None
+
+
+def persist_location(location):
+    try:
+        with open(LOCATION_FILE, 'w') as f:
+            json.dump({"location": location,
+                       "updated": datetime.datetime.now().isoformat()}, f, indent=4)
+    except Exception as e:
+        print(f"Location: could not write {LOCATION_FILE}: {e}")
+
+
+def detect_location():
+    """Location owning the attached monitors, or None when none of them is
+    claimed by one — laptop panel only, or hardware nobody declared.
+
+    With monitors of two locations attached, the one contributing more of them
+    wins; on a tie we return None so the caller keeps the current location
+    instead of flip-flopping between the two."""
+    try:
+        attached = {dev_id for dev_id, _ in active_monitors()}
+    except Exception as e:
+        print(f"Location: could not enumerate monitors: {e}")
+        return None
+
+    scores = {}
+    for name, location in LOCATIONS.items():
+        ## Same `_N` normalization as get_monitor_rect_by_alias: the suffix
+        ## tells two heads of one model apart, which is irrelevant to identity.
+        ## Count DISTINCT physical monitors, not declared keys — `PHLC17B_0`
+        ## and `PHLC17B_1` are one monitor, and counting both would let a
+        ## location win a tie purely by declaring more aliases.
+        declared = {hw_id.split('_')[0] for hw_id in location.get("monitors", {})}
+        hits = len(declared & attached)
+        if hits:
+            scores[name] = hits
+
+    if not scores:
+        return None
+
+    best = max(scores.values())
+    winners = [name for name, hits in scores.items() if hits == best]
+    if len(winners) > 1:
+        print(f"Location: ambiguous — {winners} tied on {best} monitors, keeping current")
+        return None
+    return winners[0]
+
+
+def run_location_scripts(commands, location, event):
+    """Fire-and-forget every command of a location transition.
+
+    Launched detached and windowless like run_wsl_command: a slow or broken
+    script must not stall location tracking, and under pythonw there is no
+    console for it to write to anyway."""
+    CREATE_NO_WINDOW = 0x08000000
+    for command in commands or []:
+        try:
+            subprocess.Popen(
+                command, shell=True,
+                creationflags=CREATE_NO_WINDOW,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+            print(f"Location {event} [{location}]: launched {command}")
+        except Exception as e:
+            print(f"Location {event} [{location}]: failed to launch {command}: {e}")
+
+
+def apply_location(detected, force=False):
+    """Adopt `detected` as the current location, running transition scripts.
+
+    A None detection (only the laptop panel, or an ambiguous tie) is not a
+    location change — it leaves everything as it is, which is what makes
+    undocking keep the last known location.
+
+    `force` re-runs the entry scripts even when the location has not changed;
+    startup uses it so every daemon launch re-applies its location."""
+    global CURRENT_LOCATION
+
+    if detected is None:
+        return
+    if detected == CURRENT_LOCATION and not force:
+        return
+
+    previous = CURRENT_LOCATION
+    CURRENT_LOCATION = detected
+    persist_location(detected)
+    print(f"Location: {previous or 'unknown'} -> {detected}")
+
+    ## Only leave a location we are actually leaving: a forced re-entry into
+    ## the same place must not run its own on_exit first.
+    if previous and previous != detected:
+        run_location_scripts(LOCATIONS.get(previous, {}).get("on_exit"), previous, "on_exit")
+    run_location_scripts(LOCATIONS.get(detected, {}).get("on_enter"), detected, "on_enter")
+
+
+def initialize_location():
+    """Resolve the location once, synchronously, before the workers start.
+
+    Startup always counts as a location change: the entry scripts run on every
+    launch, even when we come back up in the same place. That makes them the
+    place to put anything that must hold for the session (mounts, VPN, docker,
+    peripherals), since a daemon restart re-establishes it rather than assuming
+    a previous run left it in place.
+
+    With no location monitor attached we fall back to what the previous run
+    persisted, so booting with the lid alone still enters the last known
+    location instead of entering nothing."""
+    global CURRENT_LOCATION
+
+    CURRENT_LOCATION = load_persisted_location()
+    if CURRENT_LOCATION:
+        print(f"Location: restored '{CURRENT_LOCATION}' from {LOCATION_FILE}")
+
+    detected = detect_location()
+    if detected is None:
+        detected = CURRENT_LOCATION
+        if detected is None:
+            print("Location: no location monitor attached and none persisted — nothing to enter")
+            return
+        print(f"Location: no location monitor attached, re-entering '{detected}'")
+
+    apply_location(detected, force=True)
+
+
+def monitor_location():
+    """Polls for monitor changes and applies location transitions."""
+    print("Starting location monitor")
+    while True:
+        time.sleep(LOCATION_POLL_SECONDS)
+        try:
+            apply_location(detect_location())
+        except Exception as e:
+            print(f"Location monitor error: {e}")
+            traceback.print_exc()
+
+
 ## --- Anti-idle -------------------------------------------------------------
 ## Domain policy locks the session after a fixed idle period and the timeout is
-## not ours to change. `custom_inactivity_check` in zones.json maps a monitor
-## hardware id to a longer inactivity budget: while that monitor is attached we
+## not ours to change. A location in zones.json may declare a longer
+## `inactivity_budget`: while that location is the active one we
 ## keep the session alive by synthesizing a phantom keypress before the system
 ## counter expires, and we STOP doing it once the human has been away for
 ## (budget - system limit) — so the session still locks, just at `budget`
-## instead of at the policy value. With no listed monitor attached the budget
-## equals the system limit and the loop never injects anything.
-CUSTOM_INACTIVITY_CHECK = {}      ## hardware id -> inactivity budget in seconds
+## instead of at the policy value. A location without `inactivity_budget` keeps
+## the system limit, and the loop never injects anything.
 DEFAULT_INACTIVITY_LIMIT = 300    ## fallback when the registry says nothing
 VK_NONAME = 0xFC                  ## reserved virtual key with no meaning
 KEYEVENTF_KEYUP = 0x0002
 INACTIVITY_TICK_SECONDS = 5
-INACTIVITY_BUDGET_REFRESH_SECONDS = 30
 ## Ceiling relative to the system limit, so a policy change scales the cadence
 ## on its own. In practice the absolute cap below is the binding constraint.
 INACTIVITY_INJECT_AT = 0.6
@@ -1610,26 +1781,22 @@ def read_system_inactivity_limit():
 
 
 def inactivity_budget(system_limit):
-    """Inactivity budget for the monitors currently attached.
+    """Inactivity budget of the current location.
 
-    Any monitor listed in `custom_inactivity_check` raises the budget to its
-    value; with several attached the most permissive one wins."""
-    if not CUSTOM_INACTIVITY_CHECK:
+    A location declares `inactivity_budget` in zones.json; without one, or
+    before any location has been resolved, the policy limit stands and the
+    anti-idle loop stays inert. Never returns less than the policy limit —
+    a shorter budget would mean locking the machine EARLIER than policy asks,
+    which is not this feature's business."""
+    location = LOCATIONS.get(CURRENT_LOCATION) if CURRENT_LOCATION else None
+    if not location:
         return system_limit
 
     try:
-        attached = {dev_id for dev_id, _ in active_monitors()}
-    except Exception as e:
-        print(f"Anti-idle: could not enumerate monitors: {e}")
+        return max(int(location.get("inactivity_budget", system_limit)), system_limit)
+    except (TypeError, ValueError):
+        print(f"Anti-idle: invalid inactivity_budget for location '{CURRENT_LOCATION}'")
         return system_limit
-
-    budget = system_limit
-    for hw_id, seconds in CUSTOM_INACTIVITY_CHECK.items():
-        ## Same normalization as get_monitor_rect_by_alias: the `_N` suffix in
-        ## zones.json distinguishes two heads of one model, irrelevant here.
-        if hw_id.split('_')[0] in attached:
-            budget = max(budget, int(seconds))
-    return budget
 
 
 def press_phantom_key():
@@ -1695,21 +1862,19 @@ def monitor_inactivity():
     ## tick we see is adopted as ours instead of read as the user returning.
     adopt_next_tick = False
     budget = inactivity_budget(system_limit)
-    budget_checked_at = time.monotonic()
     budget_exhausted = False
     print(f"Anti-idle: initial budget {budget}s")
 
     while True:
         time.sleep(INACTIVITY_TICK_SECONDS)
         try:
-            now = time.monotonic()
-            if now - budget_checked_at >= INACTIVITY_BUDGET_REFRESH_SECONDS:
-                budget_checked_at = now
-                new_budget = inactivity_budget(system_limit)
-                if new_budget != budget:
-                    print(f"Anti-idle: budget {budget}s -> {new_budget}s (monitors changed)")
-                    budget = new_budget
-                    budget_exhausted = False
+            ## A dict lookup on the current location now, not a monitor
+            ## enumeration, so re-reading it every tick costs nothing.
+            new_budget = inactivity_budget(system_limit)
+            if new_budget != budget:
+                print(f"Anti-idle: budget {budget}s -> {new_budget}s (location changed)")
+                budget = new_budget
+                budget_exhausted = False
 
             tick = last_input_tick()
             if tick is None or human_tick is None:
@@ -1960,6 +2125,7 @@ def launch_program():
         threading.Thread(target=store_layouts, daemon=True, name="store_layouts"),
         threading.Thread(target=hotkey_listener, daemon=True, name="hotkeys"),
         threading.Thread(target=monitor_power_state, daemon=True, name="power"),
+        threading.Thread(target=monitor_location, daemon=True, name="location"),
         threading.Thread(target=monitor_inactivity, daemon=True, name="antiidle"),
         threading.Thread(target=watchdog, daemon=True, name="watchdog"),
     ]
@@ -2116,6 +2282,11 @@ if __name__ == "__main__":
     ## when debugging because it can be noisy on multi-monitor setups.
     print_monitor_ids()
     load_zones_config()
+
+    ## Resolve the location before any worker starts: the anti-idle loop reads
+    ## its budget from it, and a move made while the daemon was down has to
+    ## fire its scripts exactly once, here.
+    initialize_location()
 
     ## Create system tray icon and start monitoring
     launch_program()

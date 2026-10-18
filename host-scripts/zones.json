@@ -6,6 +6,7 @@
     "laptop-full"
   ],
 
+
   "obs": {
     "bin_dir": "C:\\Program Files\\obs-studio\\bin\\64bit",
     "executable": "obs64.exe",
@@ -25,25 +26,37 @@
     "move_timeout": 30
   },
 
-  "hardware_mapping": {
-    "SAM1015": "left",
-    "SAM7119": "top-left", 
-    "SAM711A": "top-right",
-    "SAM711A_0": "top-left",
-    "SAM711A_1": "top-left",
-    "SAM1018": "left",    
-    "BOE0BC9": "laptop",
-    "PHLC17B_0": "top-left",
-    "PHLC17B_1": "top-right",
-    "ACR0522": "left",
-    "ACR079A_0": "top-left",
-    "ACR079A_1": "top-right"
+  "laptop_monitors": {
+    "BOE0BC9": "laptop"
   },
 
-  "custom_inactivity_check": {
-    "SAM7119": 3600,
-    "SAM711A": 3600,
-    "SAM1017": 3600
+  "locations": {
+    "home": {
+      "inactivity_budget": 3600,
+      "monitors": {
+        "SAM1015": "left",
+        "SAM7119": "top-left",
+        "SAM711A": "top-right",
+        "SAM711A_0": "top-left",
+        "SAM711A_1": "top-left",
+        "SAM1017": "left",
+        "SAM1018": "left"
+      },
+      "on_exit": [],
+      "on_enter": []
+    },
+
+    "office": {
+      "monitors": {
+        "PHLC17B_0": "top-left",
+        "PHLC17B_1": "top-right",
+        "ACR0522": "left",
+        "ACR079A_0": "top-left",
+        "ACR079A_1": "top-right"
+      },
+      "on_exit": [],
+      "on_enter": []
+    }
   },
 
   "offsets-default":{
