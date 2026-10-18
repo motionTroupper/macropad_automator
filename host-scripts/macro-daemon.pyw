@@ -21,6 +21,7 @@ import win32process
 
 import json
 import re
+import shlex
 from pathlib import Path
 import datetime
 import subprocess
@@ -570,7 +571,22 @@ def open_window(regexp_filter):
 
     program_name = programs[regexp_filter]['program']
     print (f"Launching program {program_name}")
-    subprocess.Popen(f"start {program_name}", shell=True)
+
+    ## Launching used to go through the shell as `start <cmd>`, which spawned a
+    ## visible cmd.exe on every keypress. ShellExecute resolves the program the
+    ## same way `start` does -- honouring both PATH and the App Paths registry
+    ## key, which is the only thing that makes a bare "chrome.exe" resolve --
+    ## and never creates a console. Plain CreateProcess would not find Chrome.
+    parts = shlex.split(program_name, posix=False)
+    if not parts:
+        print(f"Empty command configured for {regexp_filter}")
+        return
+
+    executable, arguments = parts[0].strip('"'), " ".join(parts[1:])
+    try:
+        os.startfile(executable, arguments=arguments)
+    except OSError as e:
+        print(f"Could not launch {program_name}: {e}")
 
 
 def lookup_config(window_title):

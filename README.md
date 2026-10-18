@@ -13,7 +13,7 @@ It combines a CircuitPython-based firmware running on a physical macropad with a
 ├── code.py              # CircuitPython firmware for the macropad
 ├── default.json         # Default configuration loaded on startup
 ├── config.json          # Contextual mappings for keys and colors
-├── macro-daemon.py      # Windows daemon that detects active window and syncs config
+├── macro-daemon.pyw      # Windows daemon that detects active window and syncs config
 ```
 
 ---
@@ -27,7 +27,7 @@ Firmware running on the macropad:
 - Controls per-key RGB backlighting.
 - Dynamically reloads configuration via USB serial (CDC) when received.
 
-### `macro-daemon.py`
+### `macro-daemon.pyw`
 Python background process on Windows:
 - Monitors the active window (title and process).
 - Looks up the appropriate key/color configuration in `config.json`.
@@ -71,7 +71,7 @@ The base configuration loaded by the macropad at startup if no context is yet kn
 
 1. Flash `code.py` and `default.json` to the macropad.
 2. Connect the macropad to your PC (ensure it appears as a serial device).
-3. Run `macro-daemon.py` on Windows.
+3. Run `macro-daemon.pyw` on Windows.
 4. When you switch applications, the daemon detects the window and sends the corresponding layout to the macropad.
 5. Press a key on the macropad to trigger its contextual action.
 
