@@ -6,6 +6,7 @@ import pystray
 from pystray import MenuItem as item, Icon
 
 import serial
+from serial.tools import list_ports
 import queue
 
 from PIL import Image
@@ -873,14 +874,49 @@ def setup_program(active_program, hwnd):
     setup_program_layout(active_program)
 
 
+## CircuitPython with usb_cdc.enable(console=True, data=True) exposes two COM
+## ports: the REPL console on USB interface 0 and the data channel code.py
+## listens on (usb_cdc.data) on interface 2.
+MACROPAD_DATA_INTERFACE = "MI_02"
+
+
+def find_macropad_data_port():
+    """The COM port of the macropad's data channel.
+
+    Windows hands out COM numbers per interface and can renumber them when the
+    board moves to another USB port, so a hard-coded COMx ends up pointing at
+    the REPL console instead — the macropad then ignores everything we send.
+    The interface number is the stable part; the registry maps it to whatever
+    COM name the port has today."""
+    for port in list_ports.comports():
+        if port.vid is None:
+            continue
+        base = rf"SYSTEM\CurrentControlSet\Enum\USB\VID_{port.vid:04X}&PID_{port.pid:04X}&{MACROPAD_DATA_INTERFACE}"
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as key:
+                for i in range(winreg.QueryInfoKey(key)[0]):
+                    try:
+                        with winreg.OpenKey(key, winreg.EnumKey(key, i) + r"\Device Parameters") as params:
+                            if winreg.QueryValueEx(params, "PortName")[0] == port.device:
+                                return port.device
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return None
+
+
 def serial_port_initialize():
     global serial_port
     ## Initialize serial port
     if serial_port:
         serial_port.close()
         serial_port = None
-    serial_port = serial.Serial('COM4', 115200, timeout=1)  
-    print(f"Serial port COM4 initialized.")
+    port_name = find_macropad_data_port()
+    if not port_name:
+        raise serial.SerialException("macropad data port not found")
+    serial_port = serial.Serial(port_name, 115200, timeout=1)
+    print(f"Serial port {port_name} initialized.")
 
 # Función principal que monitorea el cambio de window 
 def monitor_macropad():
@@ -2153,6 +2189,10 @@ def change_tray_icon_layout(layout_id):
 
 def kill_other_instances_same_script():
     me = os.getpid()
+    ## A double-click starts us through the py launcher (pyw.exe), whose own
+    ## command line also names this script. Without sparing our ancestors we
+    ## would terminate the launcher and, through its process tree, ourselves.
+    lineage = {me} | {p.pid for p in psutil.Process(me).parents()}
 
     target = os.path.abspath(sys.argv[0]).lower()
     target_script = target.split(os.sep)[-1]
@@ -2175,6 +2215,8 @@ def kill_other_instances_same_script():
             if "python" in cmdline[0].lower() and target_script in cmdline[1].lower():
                 # Mata árbol (hijos) primero
                 for child in p.children(recursive=True):
+                    if child.pid in lineage:
+                        continue
                     try:
                         child.terminate()
                     except psutil.Error:
@@ -2189,10 +2231,6 @@ def kill_other_instances_same_script():
                 try:
                     p.wait(timeout=2)
                 except psutil.TimeoutExpired:
-    ## A double-click starts us through the py launcher (pyw.exe), whose own
-    ## command line also names this script. Without sparing our ancestors we
-    ## would terminate the launcher and, through its process tree, ourselves.
-    lineage = {me} | {p.pid for p in psutil.Process(me).parents()}
                     try:
                         p.kill()
                     except psutil.Error:
@@ -2215,8 +2253,6 @@ def window_change_callback(hWinEventHook, event, hwnd, idObject, idChild, dwEven
         ## For title changes, ignore background windows; we only react when
         ## the foreground app retitles itself (e.g. Chrome tab switch).
         if event == EVENT_OBJECT_NAMECHANGE:
-                    if child.pid in lineage:
-                        continue
             if hwnd != win32gui.GetForegroundWindow():
                 return
         elif event != EVENT_SYSTEM_FOREGROUND:

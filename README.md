@@ -31,7 +31,7 @@ Firmware running on the macropad:
 Python background process on Windows:
 - Monitors the active window (title and process).
 - Looks up the appropriate key/color configuration in `config.json`.
-- Sends the merged configuration to the macropad via serial (COM4).
+- Sends the merged configuration to the macropad via serial (the board's CDC data port, auto-detected).
 - Interprets special messages (`MSG:TYPE`, `MSG:OPEN`) received from the macropad and executes them.
 - Drives OBS over obs-websocket while Teams sits in an OBS zone: launches it, pins the
   virtual camera, records, and closes it again (see `zones.json` -> `obs`).
