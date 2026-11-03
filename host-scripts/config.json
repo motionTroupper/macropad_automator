@@ -109,7 +109,7 @@
         }
     },
     
-    "terminal":{
+    "terminal|vscode":{
         "layout":"EN",
         "keys":{
             "b1":"\\Cb\\c\\S'",
@@ -122,15 +122,6 @@
             "b2":"ff0000",
 
             "c1":"ffffff"
-        }
-    },
-    "vscode":{
-        "layout":"EN",
-        "keys":{
-            "b4":"\\C\\Sv'"
-        },
-        "colors":{
-            "b4":"0000ff"
         }
     },
     ".":{
