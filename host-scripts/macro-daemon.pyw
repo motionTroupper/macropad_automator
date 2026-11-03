@@ -2163,7 +2163,7 @@ def kill_other_instances_same_script():
 
             ## Ignore myself
             pid = p.info["pid"]
-            if pid == me:
+            if pid in lineage:
                 continue
 
             ## Get command line
@@ -2189,6 +2189,10 @@ def kill_other_instances_same_script():
                 try:
                     p.wait(timeout=2)
                 except psutil.TimeoutExpired:
+    ## A double-click starts us through the py launcher (pyw.exe), whose own
+    ## command line also names this script. Without sparing our ancestors we
+    ## would terminate the launcher and, through its process tree, ourselves.
+    lineage = {me} | {p.pid for p in psutil.Process(me).parents()}
                     try:
                         p.kill()
                     except psutil.Error:
@@ -2211,6 +2215,8 @@ def window_change_callback(hWinEventHook, event, hwnd, idObject, idChild, dwEven
         ## For title changes, ignore background windows; we only react when
         ## the foreground app retitles itself (e.g. Chrome tab switch).
         if event == EVENT_OBJECT_NAMECHANGE:
+                    if child.pid in lineage:
+                        continue
             if hwnd != win32gui.GetForegroundWindow():
                 return
         elif event != EVENT_SYSTEM_FOREGROUND:
