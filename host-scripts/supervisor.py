@@ -1,7 +1,8 @@
 """Supervisor for macro-daemon.pyw.
 
 macro-daemon.pyw started without --child (the Startup shortcut) imports this
-module and runs main(): it stops any previous instance, runs the daemon as
+module and runs main(); `python supervisor.py` runs main() directly. Either
+way it stops any previous instance, runs the daemon as
 `macro-daemon.pyw --child` and restarts it whenever it
 
 - exits with a code other than 0 (0 is Quit from the tray menu), or
@@ -27,7 +28,9 @@ from pathlib import Path
 import psutil
 
 
-SCRIPT = Path(sys.argv[0]).resolve()
+## Fixed, not sys.argv[0]: started as `python supervisor.py` the supervisor
+## must still run the daemon, not another copy of itself.
+SCRIPT = Path(__file__).resolve().parent / "macro-daemon.pyw"
 LOG_BASE = Path(tempfile.gettempdir()) / "macropad-automator"
 LOG_PATH = LOG_BASE / "macro-supervisor.log"
 DAEMON_LOG_PATH = LOG_BASE / "macro-daemon.log"
@@ -74,7 +77,9 @@ def stop_other_instances():
     this script too."""
     me = psutil.Process()
     lineage = {me.pid} | {p.pid for p in me.parents()}
-    script_name = SCRIPT.name.lower()
+    ## A supervisor may have been started either way: as macro-daemon.pyw or
+    ## as supervisor.py.
+    script_names = (SCRIPT.name.lower(), Path(__file__).name.lower())
 
     supervisors, daemons = [], []
     for p in psutil.process_iter(["pid", "name", "cmdline"]):
@@ -84,7 +89,7 @@ def stop_other_instances():
             if not (p.info["name"] or "").lower().startswith(("python", "pyw")):
                 continue
             args = [a.lower() for a in (p.info["cmdline"] or [])[1:]]
-            if not any(a.endswith(script_name) for a in args):
+            if not any(a.endswith(script_names) for a in args):
                 continue
             (daemons if "--child" in args else supervisors).append(p)
         except psutil.Error:
@@ -226,3 +231,7 @@ def supervise():
             return 1
 
         time.sleep(RESTART_DELAY)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
