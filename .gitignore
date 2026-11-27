@@ -72,3 +72,7 @@ temp/
 ### --- DOCKER ---
 .docker/
 
+
+# --- CLAUDE --- (local to each machine, never in the repo)
+.claude/
+CLAUDE.md
