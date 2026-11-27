@@ -14,6 +14,7 @@ It combines a CircuitPython-based firmware running on a physical macropad with a
 ├── default.json         # Default configuration loaded on startup
 ├── config.json          # Contextual mappings for keys and colors
 ├── macro-daemon.pyw      # Windows daemon that detects active window and syncs config
+├── supervisor.py         # Keeps the daemon running (started by macro-daemon.pyw itself)
 ```
 
 ---
@@ -35,6 +36,18 @@ Python background process on Windows:
 - Interprets special messages (`MSG:TYPE`, `MSG:OPEN`) received from the macropad and executes them.
 - Drives OBS over obs-websocket while Teams sits in an OBS zone: launches it, pins the
   virtual camera, records, and closes it again (see `zones.json` -> `obs`).
+- Follows monitor changes (docking, a USB hub unplugged) without a restart: on
+  `WM_DISPLAYCHANGE`, or a changed monitor set seen by a 3 s poll, it waits for the
+  layout to settle, then recomputes the Teams/OBS zones, re-checks location and theme,
+  and resends the macropad layout. `MSG:SCREEN` keys always use the current monitors.
+
+### `supervisor.py`
+Started with no arguments, `macro-daemon.pyw` is the supervisor: it stops any previous
+instance and runs `macro-daemon.pyw --child`, restarting it when it exits with any code
+other than 0 (Quit from the tray menu) or hangs (its watchdog file goes 15 s without an
+update). After 3 failures within 10 s it gives up and shows a message box. History goes to
+`%TEMP%\macropad-automator\macro-supervisor.log`, with the tail of every failed run's
+log. The previous run's own log is kept as `macro-daemon.prev.log`.
 
 ### `config.json`
 JSON file defining context-specific key behavior and LED color:
@@ -85,7 +98,8 @@ The base configuration loaded by the macropad at startup if no context is yet kn
 
 1. Flash `code.py` and `default.json` to the macropad.
 2. Connect the macropad to your PC (ensure it appears as a serial device).
-3. Run `macro-daemon.pyw` on Windows.
+3. Run `macro-daemon.pyw` on Windows (a Startup-folder shortcut to it starts it at logon);
+   it supervises itself, so no other launcher or scheduled task is needed.
 4. When you switch applications, the daemon detects the window and sends the corresponding layout to the macropad.
 5. Press a key on the macropad to trigger its contextual action.
 

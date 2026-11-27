@@ -1,6 +1,15 @@
 import os
 import sys
 
+## Started without --child (the Startup shortcut does that), this script is
+## only the supervisor: supervisor.py runs a copy of it with --child and
+## restarts it when it dies or hangs. Dispatched before anything else so the
+## supervisor neither redirects the daemon's log nor loads its dependencies.
+if __name__ == "__main__" and "--child" not in sys.argv[1:]:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[0])))
+    import supervisor
+    sys.exit(supervisor.main())
+
 import time
 import pystray
 from pystray import MenuItem as item, Icon
@@ -142,6 +151,12 @@ class _TimestampedWriter:
 ## "w" so each daemon run starts with a fresh log. The supervisor relaunches
 ## us on death, so accumulated history just makes it harder to find the
 ## latest cause; cross-run history lives in macro-supervisor.log instead.
+## The previous run's log is kept as macro-daemon.prev.log, so the cause of a
+## crash survives the restart that follows it.
+try:
+    os.replace(log_base / "macro-daemon.log", log_base / "macro-daemon.prev.log")
+except OSError:
+    pass
 _log_fp = open(log_base / "macro-daemon.log", "w", buffering=1, encoding="utf-8", errors="replace")
 ## Capture the original console streams before reassigning; these are None
 ## under pythonw (no console) and a real stream when launched from a terminal.
@@ -311,22 +326,51 @@ all_configurations_keys=[]  ## Keys of all_configurations, sorted; cached on rel
 toggles={}              ## Toggles state
 
 
+DISPLAY_DEVICE_ACTIVE = 0x00000001
+
+
+def monitor_device(adapter_name):
+    """The monitor device currently driven by `adapter_name` (\\\\.\\DISPLAYn).
+
+    An adapter keeps a record of every monitor it ever drove, and after a
+    hot-plug (docking, a USB hub coming and going) entry 0 can be one of those
+    stale, inactive records. Reading entry 0 blindly then reported a monitor
+    that is no longer there, and window moves went to the old layout until the
+    daemon was restarted. Prefer the entry flagged active; fall back to entry 0
+    only when none is."""
+    first = None
+    index = 0
+    while True:
+        try:
+            device = win32api.EnumDisplayDevices(adapter_name, index, 0)
+        except Exception:
+            break
+        if not device or not device.DeviceID:
+            break
+        if first is None:
+            first = device
+        if device.StateFlags & DISPLAY_DEVICE_ACTIVE:
+            return device
+        index += 1
+    if first is None:
+        raise RuntimeError(f"no monitor device for {adapter_name}")
+    return first
+
+
 def print_monitor_ids():
     print("\n--- SCANNING MONITORS ---")
     monitors = win32api.EnumDisplayMonitors()
     for i, (hMonitor, hdc, rect) in enumerate(monitors):
         monitor_info = win32api.GetMonitorInfo(hMonitor)
         adapter_name = monitor_info['Device']
-        
+
         try:
-            # Get the display device associated with the adapter
-            # Second parameter 0 is the device index for that adapter
-            device = win32api.EnumDisplayDevices(adapter_name, 0, 0)
-            device_id = device.DeviceID
+            device_id = monitor_device(adapter_name).DeviceID
             print(f"Monitor {i}:")
             print(f"  Handle: {hMonitor}")
             print(f"  Adapter: {adapter_name}")
-            print(f"  DeviceID: {device_id}") 
+            print(f"  DeviceID: {device_id}")
+            print(f"  Work area: {monitor_info['Work']}")
         except Exception as e:
             print(f"  Error reading ID: {e}")
     print("---------------------------------------\n")
@@ -338,9 +382,8 @@ def active_monitors():
         try:
             monitor_info = win32api.GetMonitorInfo(hMonitor)
             adapter_name = monitor_info['Device']
-            device = win32api.EnumDisplayDevices(adapter_name, 0, 0)
-            real_device_id = device.DeviceID
-            active_monitors.append((real_device_id.split('\\')[1], monitor_info['Work']))
+            real_device_id = monitor_device(adapter_name).DeviceID
+            active_monitors.append((real_device_id.split('\\')[1], tuple(monitor_info['Work'])))
         except Exception as e:
             print(f"Error obtaining monitor information: {e}")
     return active_monitors
@@ -408,7 +451,9 @@ def get_monitor_rect_by_alias(target_alias):
     if target_alias: 
         print(f"Monitor oficial para '{target_alias}' no encontrado. Buscando monitor extraño...")
         
-        known_ids = list(HARDWARE_ID_MAP.keys())
+        ## Same `_N` normalization as above: `PHLC17B_0` names the attached
+        ## `PHLC17B`, so it must not count as an unknown monitor here.
+        known_ids = {hw_id.split('_')[0] for hw_id in HARDWARE_ID_MAP}
         for dev_id, work_rect in active_monitors_list:
             # Is this monitor 'dev_id' one of my known ones?
             is_known = False
@@ -920,6 +965,20 @@ def serial_port_initialize():
     serial_port = serial.Serial(port_name, 115200, timeout=1)
     print(f"Serial port {port_name} initialized.")
 
+
+def resend_macropad_config(reason):
+    """Push the current program's key layout again, even when unchanged.
+
+    The macropad comes back from a re-enumeration (it may hang off the same
+    USB hub as the monitors) with its default layout, while macropad_config
+    still says it holds ours, so the regular send would skip it."""
+    global macropad_config
+    if not running_config:
+        return
+    print(f"Resending macropad layout ({reason})")
+    macropad_config = {}
+    send_command_to_macropad(running_config)
+
 # Función principal que monitorea el cambio de window 
 def monitor_macropad():
     global serial_port
@@ -935,6 +994,7 @@ def monitor_macropad():
                     serial_queue.put(data)
             else:
                 serial_port_initialize()
+                resend_macropad_config("macropad reconnected")
         except Exception as ex:
             print(f"Serial port error: {ex}")
             ## The macropad resets itself on USB:EXPOSE / USB:HIDE, which
@@ -1000,9 +1060,17 @@ def process_serial_queue():
 
 
 # Function to quit the application
+## Exit codes the supervisor reads: QUIT ends it, anything else is a failure
+## and gets the daemon restarted.
+EXIT_QUIT = 0
+EXIT_TRAY_LOST = 3
+QUIT_REQUESTED = False
+
+
 def quit(icon, item):
+    global QUIT_REQUESTED
+    QUIT_REQUESTED = True
     icon.stop()
-    sys.exit()
 
 def chat_title(title):
     parts = [part.strip() for part in title.split("|")]
@@ -1740,10 +1808,13 @@ def initialize_location():
 
 
 def monitor_location():
-    """Polls for monitor changes and applies location transitions."""
+    """Polls for monitor changes and applies location transitions; a display
+    change seen by monitor_displays wakes it at once."""
     print("Starting location monitor")
+    wake = DISPLAY_WAKE["location"]
     while True:
-        time.sleep(LOCATION_POLL_SECONDS)
+        wake.wait(LOCATION_POLL_SECONDS)
+        wake.clear()
         try:
             apply_location(detect_location())
         except Exception as e:
@@ -1828,7 +1899,92 @@ def monitor_theme():
         except Exception as e:
             print(f"Theme monitor error: {e}")
             traceback.print_exc()
-        time.sleep(poll)
+        DISPLAY_WAKE["theme"].wait(poll)
+        DISPLAY_WAKE["theme"].clear()
+
+
+## --- Display changes ---------------------------------------------------------
+## Docking, undocking or a USB hub coming and going changes the monitor set.
+## Window moves already read the monitors live; what has to follow the change
+## is everything that caches or polls them: the Teams/OBS zone corners, the
+## location, the theme, and the macropad layout when the macropad hangs off the
+## same hub. Windows broadcasts WM_DISPLAYCHANGE to top-level windows, so a
+## hidden one catches the change at once; a slow poll of the monitor set backs
+## it up for changes that arrive without the broadcast.
+DISPLAY_POLL_SECONDS = 3
+DISPLAY_SETTLE_SECONDS = 2       ## Windows reports intermediate layouts while it re-plans
+DISPLAY_SETTLE_MAX_SECONDS = 15
+WM_DISPLAYCHANGE = 0x007E
+DISPLAY_WAKE = {name: threading.Event() for name in ("location", "theme")}
+_display_changed = threading.Event()
+
+
+def monitor_signature():
+    """The attached monitors and their work areas, comparable across reads."""
+    return tuple(sorted(active_monitors()))
+
+
+def describe_monitors(signature):
+    return ", ".join(f"{dev_id}{list(rect)}" for dev_id, rect in signature) or "none"
+
+
+def display_message_window():
+    """Hidden top-level window whose only job is to hear WM_DISPLAYCHANGE.
+    Not a message-only window: those do not receive broadcasts."""
+    def wndproc(hwnd, msg, wparam, lparam):
+        if msg == WM_DISPLAYCHANGE:
+            _display_changed.set()
+        return win32gui.DefWindowProc(hwnd, msg, wparam, lparam)
+
+    try:
+        wc = win32gui.WNDCLASS()
+        wc.lpfnWndProc = wndproc
+        wc.lpszClassName = "MacropadDisplayWatcher"
+        wc.hInstance = win32api.GetModuleHandle(None)
+        class_atom = win32gui.RegisterClass(wc)
+        win32gui.CreateWindow(class_atom, "MacropadDisplayWatcher", 0, 0, 0, 0, 0,
+                              0, 0, wc.hInstance, None)
+        win32gui.PumpMessages()
+    except Exception as e:
+        ## The poll in monitor_displays still catches every change, only later.
+        print(f"Display message window died, relying on polling: {e}")
+        traceback.print_exc()
+
+
+def on_display_change(old, new, source):
+    print(f"Displays changed ({source}): {describe_monitors(old)} -> {describe_monitors(new)}")
+    refresh_teams_zone_corners()
+    for wake in DISPLAY_WAKE.values():
+        wake.set()
+    resend_macropad_config("display change")
+
+
+def monitor_displays():
+    print("Starting display monitor")
+    current = monitor_signature()
+    while True:
+        _display_changed.wait(DISPLAY_POLL_SECONDS)
+        source = "WM_DISPLAYCHANGE" if _display_changed.is_set() else "poll"
+        _display_changed.clear()
+        try:
+            seen = monitor_signature()
+            if seen == current:
+                continue
+            ## Act on the layout Windows settles on, not on the half-built
+            ## ones it reports while monitors are still being added or removed.
+            deadline = time.monotonic() + DISPLAY_SETTLE_MAX_SECONDS
+            while time.monotonic() < deadline:
+                time.sleep(DISPLAY_SETTLE_SECONDS)
+                _display_changed.clear()
+                again = monitor_signature()
+                if again == seen:
+                    break
+                seen = again
+            on_display_change(current, seen, source)
+            current = seen
+        except Exception as e:
+            print(f"Display monitor error: {e}")
+            traceback.print_exc()
 
 
 ## --- Anti-idle -------------------------------------------------------------
@@ -2295,6 +2451,8 @@ def launch_program():
         threading.Thread(target=monitor_location, daemon=True, name="location"),
         threading.Thread(target=monitor_inactivity, daemon=True, name="antiidle"),
         threading.Thread(target=watchdog, daemon=True, name="watchdog"),
+        threading.Thread(target=display_message_window, daemon=True, name="displaymsg"),
+        threading.Thread(target=monitor_displays, daemon=True, name="displays"),
     ]
     if THEME_CONFIG:
         threads.append(threading.Thread(target=monitor_theme, daemon=True, name="theme"))
@@ -2313,6 +2471,18 @@ def launch_program():
     except Exception as e:
         print(f"[main] icon_global.run() raised: {e}")
         traceback.print_exc()
+
+    ## Only Quit from the tray menu is a clean exit; losing the tray any other
+    ## way is a failure the supervisor restarts us from. os._exit, not
+    ## sys.exit: interpreter shutdown with worker threads blocked in native
+    ## calls can hang, and a hung exit would be read as a hang and restarted.
+    code = EXIT_QUIT if QUIT_REQUESTED else EXIT_TRAY_LOST
+    print(f"=== macro-daemon exiting with code {code} ({'quit' if QUIT_REQUESTED else 'tray lost'}) ===")
+    try:
+        _log_fp.flush()
+    except Exception:
+        pass
+    os._exit(code)
 
 def change_tray_icon_layout(layout_id):
     global current_tray_layout, icon_global
