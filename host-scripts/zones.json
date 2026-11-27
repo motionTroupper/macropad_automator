@@ -26,6 +26,16 @@
     "move_timeout": 30
   },
 
+  "theme": {
+    "poll": 10,
+    "statuses": {
+      "home": "dark",
+      "office": "dark",
+      "solo": "dark",
+      "other": "light"
+    }
+  },
+
   "laptop_monitors": {
     "BOE0BC9": "laptop"
   },

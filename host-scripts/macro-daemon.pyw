@@ -194,6 +194,7 @@ HARDWARE_ID_MAP = {}   ## every location's monitors merged, plus the laptop pane
 LOCATIONS = {}         ## name -> {monitors, inactivity_budget, on_enter, on_exit}
 LAPTOP_MONITORS = {}   ## panels belonging to no location; they trigger nothing
 CURRENT_LOCATION = None
+THEME_CONFIG = {}      ## {poll, statuses: {home|office|solo|other -> light|dark}}
 TEAMS_RECORDING_TOP = 0
 TEAMS_RECORDING_LEFT = 0
 TEAMS_TOP = 0
@@ -347,7 +348,7 @@ def active_monitors():
 
 def load_zones_config():
     global ZONE_DEFINITIONS, HARDWARE_ID_MAP, BORDER_OFFSET, APP_OVERRIDES, ZONE_CYCLE
-    global LOCATIONS, LAPTOP_MONITORS, OBS_CONFIG
+    global LOCATIONS, LAPTOP_MONITORS, OBS_CONFIG, THEME_CONFIG
     try:
         with open("zones.json", "r") as f:
             data = json.load(f)
@@ -356,6 +357,7 @@ def load_zones_config():
             LOCATIONS = data.get("locations", {})
             LAPTOP_MONITORS = data.get("laptop_monitors", {})
             OBS_CONFIG = data.get("obs", {})
+            THEME_CONFIG = data.get("theme", {})
 
             ## Monitors are declared per location, but the alias lookup the zone
             ## code does is location-agnostic: flatten every location plus the
@@ -373,7 +375,7 @@ def load_zones_config():
             offset_key = f"offsets-{hostname}"
             BORDER_OFFSET = data.get(offset_key, data.get("offsets-default", {}))
 
-            print(f"Loaded {len(ZONE_DEFINITIONS)} zones, {len(HARDWARE_ID_MAP)} hardware monitors, cycle of {len(ZONE_CYCLE)} zones, locations {list(LOCATIONS)}.")
+            print(f"Loaded {len(ZONE_DEFINITIONS)} zones, {len(HARDWARE_ID_MAP)} hardware monitors, cycle of {len(ZONE_CYCLE)} zones, locations {list(LOCATIONS)}, theme {THEME_CONFIG or 'off'}.")
     except Exception as e:
         print(f"Error loading zones.json: {e}")
 
@@ -993,6 +995,8 @@ def process_serial_queue():
             enter_suspend_state(data)
         elif data['code'][:5]=='IDLE:':
             toggle_monitor_timeout(data['code'][5:])
+        elif data['code'][:6]=='THEME:':
+            apply_theme_command(data['code'][6:])
 
 
 # Function to quit the application
@@ -1747,6 +1751,86 @@ def monitor_location():
             traceback.print_exc()
 
 
+## --- Theme by monitors -------------------------------------------------------
+## The attached monitors give a display status: a location's name (home,
+## office) when its monitors are attached, `other` when only undeclared
+## external screens are (a beamer, a TV), `solo` with the laptop panel alone.
+## zones.json -> theme.statuses maps each status to the OS theme, applied on
+## every status change, even when the theme is the same (home -> solo re-applies
+## dark), so a manual switch sticks only until the status changes. The first
+## reading after the daemon starts counts as a change.
+THEMES_KEY = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+
+
+def set_os_theme(light):
+    """Switch apps and system (taskbar, Start) to light or dark mode and tell
+    every top-level window, so Explorer and apps repaint without a sign-out."""
+    value = 1 if light else 0
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, THEMES_KEY) as key:
+        winreg.SetValueEx(key, "AppsUseLightTheme", 0, winreg.REG_DWORD, value)
+        winreg.SetValueEx(key, "SystemUsesLightTheme", 0, winreg.REG_DWORD, value)
+    win32gui.SendMessageTimeout(
+        win32con.HWND_BROADCAST, win32con.WM_SETTINGCHANGE, 0, "ImmersiveColorSet",
+        win32con.SMTO_ABORTIFHUNG, 5000,
+    )
+
+
+def apply_theme_command(spec):
+    """MSG:THEME:<light|dark|toggle> from the macropad. Like a manual switch,
+    it holds until the display status next changes."""
+    if spec == "toggle":
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, THEMES_KEY) as key:
+                light = not winreg.QueryValueEx(key, "AppsUseLightTheme")[0]
+        except FileNotFoundError:
+            light = False  ## no value yet means Windows is in light mode
+    elif spec in ("light", "dark"):
+        light = spec == "light"
+    else:
+        print(f"Invalid THEME spec '{spec}'")
+        return
+    set_os_theme(light)
+    print(f"Theme: macropad -> {'light' if light else 'dark'} mode")
+
+
+def display_status():
+    """home/office (via detect_location), `other` or `solo`; None when monitors
+    of two locations tie, so the caller keeps the current status. Same `_N`
+    normalization as detect_location: the suffix only tells two heads of one
+    model apart."""
+    known = {hw_id.split('_')[0]
+             for location in LOCATIONS.values()
+             for hw_id in location.get("monitors", {})}
+    laptop = {hw_id.split('_')[0] for hw_id in LAPTOP_MONITORS}
+    attached = {dev_id for dev_id, _ in active_monitors()}
+    if attached & known:
+        return detect_location()
+    if attached - laptop:
+        return "other"
+    return "solo"
+
+
+def monitor_theme():
+    """Polls the display status and applies its theme on every change."""
+    poll = THEME_CONFIG.get("poll", 10)
+    statuses = THEME_CONFIG.get("statuses", {})
+    print(f"Starting theme monitor {statuses}")
+    previous = None
+    while True:
+        try:
+            status = display_status()
+            if status is not None and status != previous:
+                theme = statuses.get(status)
+                if theme in ("light", "dark"):
+                    set_os_theme(theme == "light")
+                print(f"Theme: {previous or 'startup'} -> {status}, {theme or 'no'} theme")
+                previous = status
+        except Exception as e:
+            print(f"Theme monitor error: {e}")
+            traceback.print_exc()
+        time.sleep(poll)
+
+
 ## --- Anti-idle -------------------------------------------------------------
 ## Domain policy locks the session after a fixed idle period and the timeout is
 ## not ours to change. A location in zones.json may declare a longer
@@ -1998,8 +2082,41 @@ def on_zone_cycle_prev():
     cycle_window_zone(-1)
 
 
+def move_window_to_desktop(direction):
+    """Move the foreground window to the virtual desktop on its left (-1) or
+    right (+1) and follow it there. Does nothing at the first or last desktop.
+
+    pyvda is imported here, not at the top, so a Windows build it does not
+    support only disables this hotkey instead of the whole daemon.
+    """
+    try:
+        from pyvda import AppView, VirtualDesktop, get_virtual_desktops
+    except ImportError as e:
+        print(f"pyvda unavailable, cannot move window between desktops: {e}")
+        return
+
+    hwnd = win32gui.GetForegroundWindow()
+    if not hwnd:
+        return
+
+    view = AppView(hwnd)
+    current = view.desktop.number
+    target = current + direction
+    total = len(get_virtual_desktops())
+    if target < 1 or target > total:
+        print(f"No desktop {'left' if direction < 0 else 'right'} of {current} (of {total})")
+        return
+
+    print(f"Moving hwnd {hwnd} from desktop {current} to {target}")
+    view.move(VirtualDesktop(target))
+    VirtualDesktop(target).go()
+    view.set_focus()
+
+
 def hotkey_listener():
-    """Register ctrl+alt+shift+left/right via WinAPI RegisterHotKey and pump messages.
+    """Register ctrl+alt+shift+left/right (cycle zones) and ctrl+win+alt+shift+F13/F14
+    (move window to the left/right virtual desktop) via WinAPI RegisterHotKey
+    and pump messages.
 
     Using the WinAPI instead of the `keyboard` library avoids installing a
     low-level keyboard hook (which on Windows interferes with the Win key and
@@ -2010,20 +2127,30 @@ def hotkey_listener():
     MOD_ALT = 0x0001
     MOD_CONTROL = 0x0002
     MOD_SHIFT = 0x0004
+    MOD_WIN = 0x0008
     MOD_NOREPEAT = 0x4000
     WM_HOTKEY = 0x0312
     VK_LEFT = 0x25
     VK_RIGHT = 0x27
+    VK_F13 = 0x7C
+    VK_F14 = 0x7D
 
     HOTKEY_PREV = 1
     HOTKEY_NEXT = 2
+    HOTKEY_DESKTOP_LEFT = 3
+    HOTKEY_DESKTOP_RIGHT = 4
 
     mods = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT
+    desktop_mods = mods | MOD_WIN
 
     if not user32.RegisterHotKey(None, HOTKEY_PREV, mods, VK_LEFT):
         print("Failed to register hotkey ctrl+alt+shift+left")
     if not user32.RegisterHotKey(None, HOTKEY_NEXT, mods, VK_RIGHT):
         print("Failed to register hotkey ctrl+alt+shift+right")
+    if not user32.RegisterHotKey(None, HOTKEY_DESKTOP_LEFT, desktop_mods, VK_F13):
+        print("Failed to register hotkey ctrl+win+alt+shift+F13")
+    if not user32.RegisterHotKey(None, HOTKEY_DESKTOP_RIGHT, desktop_mods, VK_F14):
+        print("Failed to register hotkey ctrl+win+alt+shift+F14")
 
     msg = ctypes.wintypes.MSG()
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
@@ -2033,8 +2160,12 @@ def hotkey_listener():
                     on_zone_cycle_prev()
                 elif msg.wParam == HOTKEY_NEXT:
                     on_zone_cycle_next()
+                elif msg.wParam == HOTKEY_DESKTOP_LEFT:
+                    move_window_to_desktop(-1)
+                elif msg.wParam == HOTKEY_DESKTOP_RIGHT:
+                    move_window_to_desktop(+1)
             except Exception as e:
-                print(f"Error handling zone hotkey: {e}")
+                print(f"Error handling hotkey {msg.wParam}: {e}")
                 traceback.print_exc()
         user32.TranslateMessage(ctypes.byref(msg))
         user32.DispatchMessageW(ctypes.byref(msg))
@@ -2165,6 +2296,8 @@ def launch_program():
         threading.Thread(target=monitor_inactivity, daemon=True, name="antiidle"),
         threading.Thread(target=watchdog, daemon=True, name="watchdog"),
     ]
+    if THEME_CONFIG:
+        threads.append(threading.Thread(target=monitor_theme, daemon=True, name="theme"))
     if DIAGNOSTICS_ENABLED:
         threads.append(threading.Thread(target=heartbeat, daemon=True, name="heartbeat"))
         threads.append(threading.Thread(target=system_event_listener, daemon=True, name="winevt"))

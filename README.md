@@ -55,6 +55,12 @@ The base configuration loaded by the macropad at startup if no context is yet kn
 - 🧪 UUID key support (generates and re-types a UUID string)
 - 🪟 Auto-detection of app/window context using regex titles
 - ⌨️ Keyboard layout switching (EN/ES) based on context
+- 🌗 OS light/dark mode follows the display status — `home`, `office`, `solo` (laptop
+  panel alone) or `other` (a beamer, a TV) — re-applied on every status change
+  (see `zones.json` -> `theme.statuses`); the second-row chord `b1-b2-b3-b4` sends
+  `MSG:THEME:toggle` to flip it by hand until the next status change
+- 🖥️ `Ctrl+Win+Alt+Shift+F13` / `Ctrl+Win+Alt+Shift+F14` move the active window to the virtual
+  desktop on the left / right and follow it there (needs `pyvda`; meant for mouse buttons)
 - 🎥 OBS lifecycle follows the Teams window: a single OBS instance is started when Teams
   enters an OBS zone and closed when it leaves, with the virtual camera pinned to the
   camera scene while the program scene is what gets recorded
@@ -70,7 +76,7 @@ The base configuration loaded by the macropad at startup if no context is yet kn
   `%APPDATA%\obs-studio\plugin_config\obs-websocket\config.json`.
 - **Python packages**:
   ```bash
-  pip install pyserial pystray pygetwindow pywin32 psutil keyboard obsws-python
+  pip install pyserial pystray pygetwindow pywin32 psutil keyboard obsws-python pyvda
   ```
 
 ---

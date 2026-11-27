@@ -250,6 +250,7 @@
             "a4":"MSG:TOGGLE:microphone",
 
             "b1-b4":"MSG:IDLE:5,30",
+            "b1-b2-b3-b4":"MSG:THEME:toggle",
 
             "b1-b2":"MSG:SCREEN:top-left",
             "b3-b4":"MSG:SCREEN:top-right",
