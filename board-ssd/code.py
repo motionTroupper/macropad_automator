@@ -24,7 +24,11 @@ import microcontroller
 MATRIX_COLS = 8
 MATRIX_ROWS = 4 
 ADC_THRESHOLD = 0.55  
-DEBOUNCE_DELAY = 0.05  
+DEBOUNCE_DELAY = 0.05
+
+# Hard-coded reboot chord: independent of any config the host sends
+REBOOT_CHORD = {"f1", "f4"}
+REBOOT_HOLD = 2.0  # seconds the chord must be held
 
 # List of currently pressed keys
 pressed = []
@@ -159,6 +163,17 @@ def matrix_paint():
             is31[idx + 2] = 0; is31[idx + 1] = 0; is31[idx + 0] = 0
 
 
+def reboot_with_flash():
+    try: keyboard.release_all()
+    except: pass
+    try:
+        for idx in MATRIX_LED_MAP.values():
+            is31[idx + 2] = 0xff; is31[idx + 1] = 0; is31[idx + 0] = 0
+        time.sleep(0.3)
+    except: pass
+    microcontroller.reset()
+
+
 def process_strokes(code,press):
     global keyboard, SYMBOLS
 
@@ -272,6 +287,7 @@ print("Starting Anti-Ghosting Engine V3")
 
 last_read_state = []
 stable_pressed = []
+reboot_since = None
 
 while True:
     for col in range(MATRIX_COLS): drive_col(col, 1) # Reset All to Hi-Z
@@ -305,7 +321,13 @@ while True:
                 to_press = raw_set - stable_set
                 to_release = stable_set - raw_set
                 process_key(to_press, to_release)
-                
+
+            if REBOOT_CHORD.issubset(stable_pressed):
+                if reboot_since is None: reboot_since = time.monotonic()
+                elif time.monotonic() - reboot_since >= REBOOT_HOLD: reboot_with_flash()
+            else:
+                reboot_since = None
+
             time.sleep(0.01)
 
         except Exception as e:
