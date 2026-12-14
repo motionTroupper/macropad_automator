@@ -18,9 +18,9 @@ import serial
 from serial.tools import list_ports
 import queue
 
-from PIL import Image
+from PIL import Image, ImageOps
 import threading
-import pygetwindow as gw
+import random
 
 import win32api
 import win32gui
@@ -47,13 +47,6 @@ import atexit
 import faulthandler
 import tempfile
 import winreg
-
-## Optional: without it the OBS automation reports itself off instead of
-## taking the whole daemon down.
-try:
-    import obsws_python as obsws
-except ImportError:
-    obsws = None
 
 
 program_name_pattern = r'[^a-z0-9._\-\s]'
@@ -210,18 +203,8 @@ LOCATIONS = {}         ## name -> {monitors, inactivity_budget, on_enter, on_exi
 LAPTOP_MONITORS = {}   ## panels belonging to no location; they trigger nothing
 CURRENT_LOCATION = None
 THEME_CONFIG = {}      ## {poll, statuses: {home|office|solo|other -> light|dark}}
-TEAMS_RECORDING_TOP = 0
-TEAMS_RECORDING_LEFT = 0
-TEAMS_TOP = 0
-TEAMS_LEFT = 0
-## Pixel slack when matching a live Teams window against the stored zone
-## corner. A DPI-aware, multi-process window can settle a couple of pixels off
-## the requested position, so exact equality is too brittle. The two Teams
-## zones (recording vs paused) are a full monitor-third apart, so this slack
-## can never make one match the other.
-TEAMS_ZONE_MATCH_TOLERANCE = 20
-## OBS automation settings (zones.json -> "obs")
-OBS_CONFIG = {}
+## Teams background rotation settings (zones.json -> "teams_background")
+TEAMS_BACKGROUND_CONFIG = {}
 icon_global = None
 
 current_tray_layout = None
@@ -391,7 +374,7 @@ def active_monitors():
 
 def load_zones_config():
     global ZONE_DEFINITIONS, HARDWARE_ID_MAP, BORDER_OFFSET, APP_OVERRIDES, ZONE_CYCLE
-    global LOCATIONS, LAPTOP_MONITORS, OBS_CONFIG, THEME_CONFIG
+    global LOCATIONS, LAPTOP_MONITORS, TEAMS_BACKGROUND_CONFIG, THEME_CONFIG
     try:
         with open("zones.json", "r") as f:
             data = json.load(f)
@@ -399,7 +382,7 @@ def load_zones_config():
             APP_OVERRIDES = data.get("app_overrides", {})
             LOCATIONS = data.get("locations", {})
             LAPTOP_MONITORS = data.get("laptop_monitors", {})
-            OBS_CONFIG = data.get("obs", {})
+            TEAMS_BACKGROUND_CONFIG = data.get("teams_background", {})
             THEME_CONFIG = data.get("theme", {})
 
             ## Monitors are declared per location, but the alias lookup the zone
@@ -472,12 +455,7 @@ def get_monitor_rect_by_alias(target_alias):
 
 def zone_target_rect(zone_key, app_name=None, quiet=False):
     """Where a window would land in `zone_key`, as (x, y, w, h), or None when
-    the zone's start monitor is not connected.
-
-    Split out of move_window_to_zone because the Teams watcher needs to know
-    where a zone *is* without moving anything into it: the OBS automation has
-    to recognise a Teams window sitting in an OBS zone even on a run where the
-    daemon never moved it there (a supervisor restart mid-meeting)."""
+    the zone's start monitor is not connected."""
 
     zone = ZONE_DEFINITIONS.get(zone_key)
     if not zone:
@@ -537,8 +515,6 @@ def zone_target_rect(zone_key, app_name=None, quiet=False):
 
 
 def move_window_to_zone(zone_key):
-    global TEAMS_RECORDING_TOP, TEAMS_RECORDING_LEFT, BORDER_OFFSET, APP_OVERRIDES, TEAMS_LEFT, TEAMS_TOP
-
     zone = ZONE_DEFINITIONS.get(zone_key)
     if not zone:
         print(f"Zona {zone_key} no existe")
@@ -572,22 +548,6 @@ def move_window_to_zone(zone_key):
         win32gui.MoveWindow(hwnd, final_x, final_y, final_w, final_h, True)
         win32gui.MoveWindow(hwnd, final_x, final_y, final_w, final_h, True)
         win32gui.SetForegroundWindow(hwnd)
-
-        ## Record where the window ACTUALLY ended up, not where we asked it to
-        ## go. A DPI-aware target (Teams is WebView2/multi-process) can settle
-        ## a few pixels off `final_x/final_y` after the WM_DPICHANGED reflow,
-        ## and check_teams_window matches these against the live window rect —
-        ## so storing the requested coords would make the (tolerant) match miss.
-        actual_left, actual_top, _, _ = win32gui.GetWindowRect(hwnd)
-
-        if zone.get("is_teams_recording_zone", False):
-            TEAMS_RECORDING_LEFT = actual_left
-            TEAMS_RECORDING_TOP = actual_top
-
-        if zone.get("is_teams_zone", False):
-            TEAMS_LEFT = actual_left
-            TEAMS_TOP = actual_top
-
     except Exception as e:
         print(f"Error: {e}")
 
@@ -1072,475 +1032,44 @@ def quit(icon, item):
     QUIT_REQUESTED = True
     icon.stop()
 
-def chat_title(title):
-    parts = [part.strip() for part in title.split("|")]
-    for i, part in enumerate(parts):
-        if part == "Bosonit" and i > 0:
-            return parts[i - 1]
-    return None
-
-def at_teams_zone(window, zone_top, zone_left):
-    ## A zone corner of (0, 0) means "never set this run" — don't match stray
-    ## windows sitting near the screen origin against an unconfigured zone.
-    if zone_top == 0 and zone_left == 0:
-        return False
-    return (abs(window.top - zone_top) <= TEAMS_ZONE_MATCH_TOLERANCE and
-            abs(window.left - zone_left) <= TEAMS_ZONE_MATCH_TOLERANCE)
+## --- Teams background --------------------------------------------------------
+## New Teams cannot be told which background to use, but it remembers the one
+## picked by its file name in the Uploads folder. Overwriting that file (and its
+## thumbnail) with a random image on every daemon start rotates the background
+## while Teams keeps it selected. Settings: zones.json -> "teams_background".
+TEAMS_BACKGROUND_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+TEAMS_BACKGROUND_SIZE = (1920, 1080)
+TEAMS_BACKGROUND_THUMB_SIZE = (280, 158)
 
 
-## --- OBS ------------------------------------------------------------------
-## One OBS instance covers both jobs that used to need two. Its virtual camera
-## is pinned to the camera scene (scene collection key "virtual-camera":
-## {"type2": 1, "scene": ...}, where 1 is VCamOutputType::SceneOutput), which
-## leaves the program feed free to be a different scene — and the program feed
-## is what gets recorded. Because there is exactly one process to talk to, the
-## daemon can own its lifetime: bring it up when Teams enters an OBS zone,
-## take it down when Teams leaves.
-##
-## Control goes over obs-websocket instead of global hotkeys: a successful
-## connect is the only trustworthy "OBS is ready" signal after a launch, and
-## StopRecord hands back the real output path.
-
-OBS_FAILED = object()          ## obs_call's "the request did not happen"
-OBS_OWNED_ENV = "MACROPAD_OBS" ## marks an OBS this daemon started
-obs_client = None
-obs_client_lock = threading.RLock()
-obs_unavailable_logged = False
-
-
-def obs_enabled():
-    """False when OBS automation cannot run at all — no config block, or the
-    websocket client is missing. Logged once, not once per poll."""
-    global obs_unavailable_logged
-    reason = None
-    if obsws is None:
-        reason = "obsws-python is not installed (pip install obsws-python)"
-    elif not OBS_CONFIG:
-        reason = "zones.json has no 'obs' block"
-    if reason:
-        if not obs_unavailable_logged:
-            print(f"OBS automation disabled: {reason}")
-            obs_unavailable_logged = True
-        return False
-    return True
-
-
-def obs_websocket_credentials():
-    """Port and password come from obs-websocket's own config file, not from
-    zones.json: zones.json is tracked in git, and OBS already stores that
-    secret in APPDATA. One source, and nothing to keep in sync."""
-    configured = OBS_CONFIG.get("websocket_config")
-    path = Path(configured) if configured else (
-        Path(os.environ["APPDATA"]) / "obs-studio" / "plugin_config" / "obs-websocket" / "config.json")
-    with open(path, "r", encoding="utf-8") as f:
-        cfg = json.load(f)
-    if not cfg.get("server_enabled"):
-        print(f"Warning: obs-websocket server is disabled in {path}")
-    return cfg.get("server_port", 4455), cfg.get("server_password", "")
-
-
-def obs_process():
-    """The running obs64.exe, or None."""
-    wanted = OBS_CONFIG.get("executable", "obs64.exe").lower()
-    for p in psutil.process_iter(["pid", "name"]):
-        try:
-            if (p.info["name"] or "").lower() == wanted:
-                return p
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
-    return None
-
-
-def obs_is_ours(proc):
-    """Whether we may close this OBS: only one we started ourselves.
-
-    The marker is an environment variable rather than a command line flag
-    because OBS parses its own argv, and it is not our place to feed it a flag
-    it does not know. Reading it back from the process means ownership
-    survives a daemon restart — the supervisor can relaunch us mid-meeting and
-    we still know whose OBS that is."""
+def rotate_teams_background():
+    """Copy a random image from the source folder over the Teams upload."""
+    if not TEAMS_BACKGROUND_CONFIG:
+        print("Teams background rotation disabled: zones.json has no 'teams_background' block")
+        return
     try:
-        return OBS_OWNED_ENV in proc.environ()
-    except (psutil.Error, OSError) as e:
-        print(f"Could not read the OBS environment ({e}); treating it as not ours")
-        return False
+        source_dir = Path(os.path.expandvars(TEAMS_BACKGROUND_CONFIG["source_dir"]))
+        uploads_dir = Path(os.path.expandvars(TEAMS_BACKGROUND_CONFIG["uploads_dir"]))
+        target = TEAMS_BACKGROUND_CONFIG["target"]
 
+        candidates = sorted(p for p in source_dir.iterdir()
+                            if p.is_file() and p.suffix.lower() in TEAMS_BACKGROUND_EXTENSIONS)
+        if not candidates:
+            print(f"Teams background: no images in {source_dir}")
+            return
+        if not uploads_dir.is_dir():
+            print(f"Teams background: uploads folder {uploads_dir} not found")
+            return
 
-def obs_connect(timeout):
-    """Connect and authenticate, retrying until `timeout` seconds have passed.
-
-    This doubles as the readiness wait after a launch: OBS binds the websocket
-    only once its frontend is up, which is what a fixed sleep could only ever
-    guess at."""
-    global obs_client
-    try:
-        port, password = obs_websocket_credentials()
+        choice = random.choice(candidates)
+        with Image.open(choice) as img:
+            img = img.convert("RGB")
+            ImageOps.fit(img, TEAMS_BACKGROUND_SIZE, Image.LANCZOS).save(uploads_dir / f"{target}.png", "PNG")
+            ImageOps.fit(img, TEAMS_BACKGROUND_THUMB_SIZE, Image.LANCZOS).save(uploads_dir / f"{target}_thumb.png", "PNG")
+        print(f"Teams background set to {choice.name}")
     except Exception as e:
-        print(f"Could not read the obs-websocket config: {e}")
-        return None
-
-    host = OBS_CONFIG.get("host", "localhost")
-    deadline = time.monotonic() + timeout
-    last_error = None
-    while True:
-        try:
-            client = obsws.ReqClient(host=host, port=port, password=password, timeout=5)
-            version = client.get_version()
-            print(f"OBS websocket connected (OBS {version.obs_version}, websocket {version.obs_web_socket_version})")
-            obs_client = client
-            return client
-        except Exception as e:
-            last_error = e
-            if time.monotonic() >= deadline:
-                print(f"OBS websocket unreachable after {timeout}s: {last_error}")
-                return None
-            time.sleep(0.5)
-
-
-def obs_call(action):
-    """Run `action(client)`, reconnecting once if the socket is stale (OBS was
-    restarted by hand, or closed and reopened since we last spoke to it).
-    Returns OBS_FAILED when the request could not be made."""
-    global obs_client
-    if not obs_enabled():
-        return OBS_FAILED
-
-    with obs_client_lock:
-        for attempt in (1, 2):
-            client = obs_client or obs_connect(OBS_CONFIG.get("connect_timeout", 5))
-            if not client:
-                return OBS_FAILED
-            try:
-                return action(client)
-            except Exception as e:
-                print(f"OBS request failed (attempt {attempt}): {e}")
-                try:
-                    client.disconnect()
-                except Exception:
-                    pass
-                obs_client = None
-        return OBS_FAILED
-
-
-def obs_disconnect():
-    global obs_client
-    with obs_client_lock:
-        if obs_client:
-            try:
-                obs_client.disconnect()
-            except Exception:
-                pass
-            obs_client = None
-
-
-def obs_set_webcam_visible(visible):
-    """Show/hide the webcam item inside the camera scene. The macropad still
-    toggles this by OBS hotkey; the daemon only sets the initial state, which
-    is hidden — the same net effect the old show-then-hide hotkey pair had."""
-    scene = OBS_CONFIG.get("camera_scene")
-    source = OBS_CONFIG.get("webcam_source")
-    if not scene or not source:
-        return
-    item = obs_call(lambda c: c.get_scene_item_id(scene, source))
-    if item is OBS_FAILED:
-        return
-    obs_call(lambda c: c.set_scene_item_enabled(scene, item.scene_item_id, visible))
-
-
-def obs_ensure_running():
-    """Make sure OBS is up, reachable and in Teams shape. True when it is
-    ready to take commands."""
-    if not obs_enabled():
-        return False
-
-    proc = obs_process()
-    if proc:
-        print(f"OBS is already running (pid {proc.pid}, ours={obs_is_ours(proc)})")
-    else:
-        bin_dir = OBS_CONFIG.get("bin_dir")
-        executable = str(Path(bin_dir) / OBS_CONFIG.get("executable", "obs64.exe"))
-        args = [
-            executable,
-            "--profile", OBS_CONFIG["profile"],
-            "--collection", OBS_CONFIG["collection"],
-            "--scene", OBS_CONFIG["program_scene"],
-            "--startvirtualcam",          ## camera live as early as possible
-            "--minimize-to-tray",         ## never steal focus from the meeting
-            "--disable-updater",
-            "--disable-missing-files-check",
-        ]
-        try:
-            ## Two things matter here. cwd: obs64.exe resolves its locale,
-            ## plugins and data relative to its own bin directory and will not
-            ## start without it. env: the ownership marker, so we only ever
-            ## close an OBS we started. And no --multi on purpose — OBS then
-            ## enforces a single instance itself.
-            subprocess.Popen(
-                args,
-                cwd=bin_dir,
-                env=dict(os.environ, **{OBS_OWNED_ENV: "1"}),
-                creationflags=subprocess.CREATE_NO_WINDOW,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            print(f"Launched OBS [{OBS_CONFIG['profile']} / {OBS_CONFIG['collection']}]")
-        except Exception as e:
-            print(f"Could not launch OBS: {e}")
-            return False
-
-    if not obs_connect(OBS_CONFIG.get("ready_timeout", 40)):
-        return False
-
-    if obs_call(lambda c: c.set_current_program_scene(OBS_CONFIG["program_scene"])) is OBS_FAILED:
-        return False
-
-    status = obs_call(lambda c: c.get_virtual_cam_status())
-    if status is OBS_FAILED:
-        return False
-    if not status.output_active:
-        obs_call(lambda c: c.start_virtual_cam())
-        print("OBS virtual camera started")
-
-    obs_set_webcam_visible(False)
-    return True
-
-
-def obs_start_recording():
-    status = obs_call(lambda c: c.get_record_status())
-    if status is OBS_FAILED:
-        return
-    if not status.output_active:
-        obs_call(lambda c: c.start_record())
-        print("OBS recording started")
-    elif status.output_paused:
-        obs_call(lambda c: c.resume_record())
-        print("OBS recording resumed")
-
-
-def obs_pause_recording():
-    status = obs_call(lambda c: c.get_record_status())
-    if status is OBS_FAILED:
-        return
-    if status.output_active and not status.output_paused:
-        obs_call(lambda c: c.pause_record())
-        print("OBS recording paused")
-
-
-def obs_stop_recording(base_name):
-    """Stop the recording and file it under `base_name`.
-
-    StopRecord returns the path OBS actually wrote, which is why the old
-    "rename Videos\\latest.mp4 in a retry loop" dance — and the
-    FilenameFormatting=latest + OverwriteIfExists profile trick behind it —
-    is gone. The retries that remain are only for the moment where OBS still
-    holds the file handle open."""
-    status = obs_call(lambda c: c.get_record_status())
-    if status is OBS_FAILED or not status.output_active:
-        return
-
-    response = obs_call(lambda c: c.stop_record())
-    if response is OBS_FAILED:
-        print("OBS did not accept the stop request; the recording is still running")
-        return
-    source = Path(getattr(response, "output_path", "") or "")
-    print(f"OBS recording stopped: {source}")
-
-    ## Wait for the output to actually close before touching the file.
-    for _ in range(int(OBS_CONFIG.get("stop_timeout", 30)) * 2):
-        status = obs_call(lambda c: c.get_record_status())
-        if status is OBS_FAILED or not status.output_active:
-            break
-        time.sleep(0.5)
-
-    if not source.name:
-        print("OBS reported no output path; nothing to file")
-        return
-
-    captures = Path(OBS_CONFIG.get("captures_dir") or source.parent)
-    target = captures / f"{base_name}{source.suffix}"
-    last_error = None
-    for _ in range(int(OBS_CONFIG.get("move_timeout", 30))):
-        try:
-            captures.mkdir(parents=True, exist_ok=True)
-            os.replace(source, target)
-            print(f"Recording filed as {target}")
-            return
-        except FileNotFoundError:
-            print(f"Recording {source} is not there any more")
-            return
-        except OSError as e:
-            last_error = e
-            time.sleep(1)
-    print(f"Gave up moving {source} to {target}: {last_error}")
-
-
-def obs_windows(pid):
-    """Top level windows belonging to `pid`."""
-    found = []
-
-    def collect(hwnd, _):
-        try:
-            if win32process.GetWindowThreadProcessId(hwnd)[1] == pid:
-                found.append(hwnd)
-        except Exception:
-            pass
-        return True
-
-    win32gui.EnumWindows(collect, None)
-    return found
-
-
-def obs_shutdown():
-    """Stop the virtual camera and close OBS — only if it is ours.
-
-    Order matters: the recording is already stopped by the caller, because a
-    recording that dies with the process is a truncated file. The close is a
-    WM_CLOSE first; terminate/kill are the escalation for an OBS that will not
-    go (both safe now that nothing is being written)."""
-    if not obs_enabled():
-        return
-
-    status = obs_call(lambda c: c.get_virtual_cam_status())
-    if status is not OBS_FAILED and status.output_active:
-        obs_call(lambda c: c.stop_virtual_cam())
-        print("OBS virtual camera stopped")
-
-    obs_disconnect()
-
-    proc = obs_process()
-    if not proc:
-        return
-    if not obs_is_ours(proc):
-        print(f"Leaving OBS (pid {proc.pid}) open: this daemon did not start it")
-        return
-
-    for hwnd in obs_windows(proc.pid):
-        try:
-            win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
-        except Exception:
-            pass
-
-    try:
-        proc.wait(timeout=OBS_CONFIG.get("close_timeout", 15))
-        print("OBS closed")
-        return
-    except psutil.TimeoutExpired:
-        print("OBS ignored the close request; terminating")
-    except psutil.Error:
-        return
-
-    for step in (proc.terminate, proc.kill):
-        try:
-            step()
-            proc.wait(timeout=5)
-            print("OBS closed")
-            return
-        except psutil.TimeoutExpired:
-            continue
-        except psutil.Error:
-            return
-
-
-def refresh_teams_zone_corners():
-    """Recompute the OBS zone corners from zones.json.
-
-    move_window_to_zone stores the corner a window actually landed on, but
-    only for zones it was asked to move something into during this run — the
-    globals start at (0, 0), and at_teams_zone refuses to match those. Without
-    this the automation would never fire on a run where the daemon did not
-    move Teams itself, which is exactly the mid-meeting restart case. Also
-    keeps the corners honest across a dock/undock."""
-    global TEAMS_RECORDING_TOP, TEAMS_RECORDING_LEFT, TEAMS_TOP, TEAMS_LEFT
-
-    for zone_key, zone in ZONE_DEFINITIONS.items():
-        if not (zone.get("is_teams_recording_zone") or zone.get("is_teams_zone")):
-            continue
-        rect = zone_target_rect(zone_key, quiet=True)
-        if not rect:
-            continue
-        if zone.get("is_teams_recording_zone"):
-            TEAMS_RECORDING_LEFT, TEAMS_RECORDING_TOP = rect[0], rect[1]
-        else:
-            TEAMS_LEFT, TEAMS_TOP = rect[0], rect[1]
-
-
-def check_teams_window():
-    """Follow the Teams window in and out of the OBS zones.
-
-    Zone         -> what OBS does
-    recording    -> virtual camera live, recording running
-    camera       -> virtual camera live, recording paused
-    neither      -> recording stopped and filed, OBS closed
-
-    OBS used to be two instances the user had to start by hand, driven blind
-    by global hotkeys. Now entering a zone launches it and leaving both closes
-    it."""
-    print("Starting Teams window monitor")
-
-    poll = OBS_CONFIG.get("poll", 1)
-    state = None                ## None | "camera" | "recording"
-    recording_name = None
-    absent_polls = 0
-    corners_refreshed = None
-
-    while True:
-        try:
-            ## Slow beat, not once at startup: monitors come and go.
-            if corners_refreshed is None or time.monotonic() - corners_refreshed > 30:
-                refresh_teams_zone_corners()
-                corners_refreshed = time.monotonic()
-
-            detected = None
-            detected_title = None
-            for window in gw.getAllWindows():
-                title = window.title or ""
-                if "teams" not in title.lower():
-                    continue
-                if at_teams_zone(window, TEAMS_RECORDING_TOP, TEAMS_RECORDING_LEFT):
-                    detected, detected_title = "recording", title
-                    break   ## the recording zone wins over the camera one
-                if at_teams_zone(window, TEAMS_TOP, TEAMS_LEFT):
-                    detected, detected_title = "camera", title
-
-            ## Teams drops out of its zone while it is being moved, and while
-            ## a meeting window replaces a chat window. Tearing OBS down for
-            ## that would cost the recording, so only a sustained absence
-            ## counts as having left.
-            if detected is None and state is not None:
-                absent_polls += 1
-                if absent_polls * poll < OBS_CONFIG.get("close_grace", 5):
-                    time.sleep(poll)
-                    continue
-            else:
-                absent_polls = 0
-
-            if detected and state is None:
-                if obs_enabled():
-                    if not obs_ensure_running():
-                        ## Retry on the next tick rather than pretend we are up.
-                        time.sleep(poll)
-                        continue
-                recording_name = f"{datetime.datetime.now().strftime('%Y%m%d_%H%M')}_{chat_title(detected_title) or 'Meeting'}"
-                print(f"Teams entered the {detected} zone: {recording_name}")
-
-            if detected == "recording" and state != "recording":
-                obs_start_recording()
-            elif detected == "camera" and state == "recording":
-                obs_pause_recording()
-            elif detected is None and state is not None:
-                print("Teams left the OBS zones")
-                obs_stop_recording(recording_name or datetime.datetime.now().strftime('%Y%m%d_%H%M_Meeting'))
-                obs_shutdown()
-                recording_name = None
-
-            state = detected
-
-        except Exception as e:
-            print(f"Teams monitor error: {e}")
-            traceback.print_exc()
-
-        time.sleep(poll)
+        print(f"Teams background rotation failed: {e}")
+        traceback.print_exc()
 
 
 def heartbeat():
@@ -1906,8 +1435,7 @@ def monitor_theme():
 ## --- Display changes ---------------------------------------------------------
 ## Docking, undocking or a USB hub coming and going changes the monitor set.
 ## Window moves already read the monitors live; what has to follow the change
-## is everything that caches or polls them: the Teams/OBS zone corners, the
-## location, the theme, and the macropad layout when the macropad hangs off the
+## is everything that caches or polls them: the location, the theme, and the macropad layout when the macropad hangs off the
 ## same hub. Windows broadcasts WM_DISPLAYCHANGE to top-level windows, so a
 ## hidden one catches the change at once; a slow poll of the monitor set backs
 ## it up for changes that arrive without the broadcast.
@@ -1953,7 +1481,6 @@ def display_message_window():
 
 def on_display_change(old, new, source):
     print(f"Displays changed ({source}): {describe_monitors(old)} -> {describe_monitors(new)}")
-    refresh_teams_zone_corners()
     for wake in DISPLAY_WAKE.values():
         wake.set()
     resend_macropad_config("display change")
@@ -2444,7 +1971,7 @@ def launch_program():
         threading.Thread(target=monitor_macropad, daemon=True, name="macropad"),
         threading.Thread(target=monitor_windows, daemon=True, name="winhook"),
         threading.Thread(target=monitor_keyboard_layout, daemon=True, name="kblayout"),
-        threading.Thread(target=check_teams_window, daemon=True, name="teams"),
+        threading.Thread(target=rotate_teams_background, daemon=True, name="teams_bg"),
         threading.Thread(target=store_layouts, daemon=True, name="store_layouts"),
         threading.Thread(target=hotkey_listener, daemon=True, name="hotkeys"),
         threading.Thread(target=monitor_power_state, daemon=True, name="power"),

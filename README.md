@@ -34,11 +34,12 @@ Python background process on Windows:
 - Looks up the appropriate key/color configuration in `config.json`.
 - Sends the merged configuration to the macropad via serial (the board's CDC data port, auto-detected).
 - Interprets special messages (`MSG:TYPE`, `MSG:OPEN`) received from the macropad and executes them.
-- Drives OBS over obs-websocket while Teams sits in an OBS zone: launches it, pins the
-  virtual camera, records, and closes it again (see `zones.json` -> `obs`).
+- On every start, sets a random Teams background: it overwrites the Teams custom
+  background chosen in Teams (`target`, plus its thumbnail) with a random image
+  from `source_dir` (see `zones.json` -> `teams_background`).
 - Follows monitor changes (docking, a USB hub unplugged) without a restart: on
   `WM_DISPLAYCHANGE`, or a changed monitor set seen by a 3 s poll, it waits for the
-  layout to settle, then recomputes the Teams/OBS zones, re-checks location and theme,
+  layout to settle, then re-checks location and theme,
   and resends the macropad layout. `MSG:SCREEN` keys always use the current monitors.
 
 ### `supervisor.py`
@@ -74,9 +75,7 @@ The base configuration loaded by the macropad at startup if no context is yet kn
   `MSG:THEME:toggle` to flip it by hand until the next status change
 - 🖥️ `Ctrl+Win+Alt+Shift+F13` / `Ctrl+Win+Alt+Shift+F14` move the active window to the virtual
   desktop on the left / right and follow it there (needs `pyvda`; meant for mouse buttons)
-- 🎥 OBS lifecycle follows the Teams window: a single OBS instance is started when Teams
-  enters an OBS zone and closed when it leaves, with the virtual camera pinned to the
-  camera scene while the program scene is what gets recorded
+- 🖼️ Teams background rotates at random on every start of the automator
 
 ---
 
@@ -84,12 +83,9 @@ The base configuration loaded by the macropad at startup if no context is yet kn
 
 - **Hardware**: A CircuitPython-compatible board with HID + CDC support (e.g., Raspberry Pi Pico)
 - **OS**: Windows
-- **OBS Studio** 28+ (32.2.1 tested) with its websocket server enabled, for the Teams
-  camera/recording automation. Port and password are read from OBS's own
-  `%APPDATA%\obs-studio\plugin_config\obs-websocket\config.json`.
 - **Python packages**:
   ```bash
-  pip install pyserial pystray pygetwindow pywin32 psutil keyboard obsws-python pyvda
+  pip install pyserial pystray pillow pywin32 psutil keyboard pyvda
   ```
 
 ---

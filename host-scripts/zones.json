@@ -7,23 +7,10 @@
   ],
 
 
-  "obs": {
-    "bin_dir": "C:\\Program Files\\obs-studio\\bin\\64bit",
-    "executable": "obs64.exe",
-    "profile": "Teams Camera",
-    "collection": "camera",
-    "program_scene": "Teams Mtg",
-    "camera_scene": "Camara",
-    "webcam_source": "NVIDIA",
-    "captures_dir": "C:\\Users\\raul.mzabala\\Videos\\Captures",
-
-    "poll": 1,
-    "close_grace": 5,
-    "ready_timeout": 40,
-    "connect_timeout": 5,
-    "close_timeout": 15,
-    "stop_timeout": 30,
-    "move_timeout": 30
+  "teams_background": {
+    "source_dir": "C:\\Users\\raul.mzabala\\Local data\\backgrounds\\teams",
+    "uploads_dir": "%LOCALAPPDATA%\\Packages\\MSTeams_8wekyb3d8bbwe\\LocalCache\\Microsoft\\MSTeams\\Backgrounds\\Uploads",
+    "target": "95003131-da89-41fd-b5f1-8699ef175be5"
   },
 
   "theme": {
@@ -112,7 +99,6 @@
     },
     "left-top": {
       "monitor": "left",
-      "is_teams_recording_zone": true,
       "min_x": 0,
       "max_x": 100,
       "min_y": 0,
@@ -120,7 +106,6 @@
     },
     "left-mid": {
       "monitor": "left",
-      "is_teams_zone": true,
       "min_x": 0,
       "max_x": 100,
       "min_y": 33.3,
