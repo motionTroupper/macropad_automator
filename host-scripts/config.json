@@ -109,11 +109,12 @@
         }
     },
     
-    "terminal|vscode":{
+    "terminal|vscode|ubuntu":{
         "layout":"EN",
         "keys":{
             "b1":"\\Cb\\c\\S'",
             "b2":"\\Cb\\c\\S5",
+            "b1-b4":"\\Cb\\c\\SO\\s",
 
             "c1":"\\Cb\\cz"
         },
