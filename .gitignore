@@ -3,6 +3,7 @@ temp
 OLD
 host-scripts/app_layouts.json
 host-scripts/location.json
+.knowledge_library
 
 ### --- SISTEMA OPERATIVO ---
 .DS_Store
